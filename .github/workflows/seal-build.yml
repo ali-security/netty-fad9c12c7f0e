@@ -1,0 +1,88 @@
+name: Seal build netty-codec
+
+# Builds netty-codec (jar + tests jar) with JDK 8, as the public release was
+# (Build-Jdk 1.8.0_402), and runs the test suites of every module that holds a
+# patched path. The full netty reactor test run exceeds the CI time budget.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suites'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MODULES: codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp
+  GATE_FLAGS: -Dcheckstyle.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '8'
+          cache: 'maven'
+
+      - name: Build and install modules (tests compiled, run in next step)
+        run: ./mvnw -B -ntp clean install -pl "$MODULES" -am -DskipTests=true $GATE_FLAGS
+
+      - name: Run tests (boringssl-static tcnative so the OpenSSL test variants run)
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            FILTER=$(echo "${{ inputs.test-filter }}" | tr ' ' ',')
+            ./mvnw -B -ntp -Pboringssl test -pl "$MODULES" -Dtest="$FILTER" -DfailIfNoTests=false -Dio.netty.testsuite.badHost=netty.io $GATE_FLAGS
+          else
+            ./mvnw -B -ntp -Pboringssl test -pl "$MODULES" -Dio.netty.testsuite.badHost=netty.io $GATE_FLAGS
+          fi
+
+      - name: Upload netty-codec artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*-sources.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, collections
+          import xml.etree.ElementTree as ET
+          tot = collections.Counter()
+          per_mod = collections.defaultdict(collections.Counter)
+          skips = collections.defaultdict(list)
+          for f in sorted(glob.glob('*/target/surefire-reports/TEST-*.xml')):
+              mod = f.split('/')[0]
+              r = ET.parse(f).getroot()
+              for k in ('tests', 'failures', 'errors', 'skipped'):
+                  n = int(r.get(k, 0)); tot[k] += n; per_mod[mod][k] += n
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = (s.get('message') or (s.text or '').strip() or 'no message').splitlines()[0][:200]
+                      skips[reason].append(tc.get('classname', '').split('.')[-1] + '.' + tc.get('name', ''))
+          print('=== Skipped tests by reason ===')
+          for reason, tests in sorted(skips.items(), key=lambda x: -len(x[1])):
+              shown = ', '.join(sorted(set(tests))[:6])
+              more = '' if len(set(tests)) <= 6 else ' (+%d more)' % (len(set(tests)) - 6)
+              print('SKIPPED %d [%s]: %s%s' % (len(tests), reason, shown, more))
+          print('=== Per-module test results ===')
+          for mod, c in sorted(per_mod.items()):
+              print('%s: Tests run: %d, Failures: %d, Errors: %d, Skipped: %d, Passed: %d' % (mod, c['tests'], c['failures'], c['errors'], c['skipped'], c['tests'] - c['failures'] - c['errors'] - c['skipped']))
+          print('=== TOTAL: Tests run: %d, Failures: %d, Errors: %d, Skipped: %d, Passed: %d ===' % (tot['tests'], tot['failures'], tot['errors'], tot['skipped'], tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']))
+          EOF
